@@ -276,6 +276,14 @@ export function useInvestments() {
         let earning: number
         if (update) {
           end = update.amount
+          // Add post-update deposits/withdrawals so end reflects actual month-end holding
+          const postUpdateDeposits = inMonth
+            .filter((t) => t.type === 'deposit' && (t.date > update.date || (t.date === update.date && t.created_at > update.created_at)))
+            .reduce((s, t) => s + t.amount, 0)
+          const postUpdateWithdrawals = inMonth
+            .filter((t) => t.type === 'withdrawal' && (t.date > update.date || (t.date === update.date && t.created_at > update.created_at)))
+            .reduce((s, t) => s + t.amount, 0)
+          end += postUpdateDeposits - postUpdateWithdrawals
           // growth only: what it's worth now, minus what it was worth plus what was put in, minus fees paid
           earning = end - (prev + deposits - withdrawals) - fees
         } else {
