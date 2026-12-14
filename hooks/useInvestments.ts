@@ -29,6 +29,7 @@ export interface InvestmentTransaction {
   date: string
   notes: string | null
   fee_amount: number
+  exchange_rate: number | null
   created_at: string
 }
 
@@ -50,6 +51,34 @@ export interface InvestmentWithData extends Investment {
   netPL: number
 }
 
+export interface ClientAllocation {
+  id: string
+  investment_id: string
+  client_name: string
+  ngn_amount: number
+  try_amount: number
+  entry_rate: number
+  entry_date: string
+  pool_value_at_entry: number
+  exit_date: string | null
+  exit_try_amount: number | null
+  exit_rate: number | null
+  exit_ngn_amount: number | null
+  notes: string | null
+  created_at: string
+}
+
+export interface ClientAllocationWithData extends ClientAllocation {
+  sharePct: number
+  currentTryShare: number
+  currentRate: number
+  currentNgnValue: number
+  tryGrowthNgn: number
+  fxPlNgn: number
+  totalPlNgn: number
+  returnPct: number
+}
+
 export type CurrencyCode = 'NGN' | 'USD' | 'TRY'
 
 // Anything that isn't USD or TRY is treated as naira
@@ -60,16 +89,19 @@ export function currencyOf(currency: string): CurrencyCode {
 export function useInvestments() {
   const [investments, setInvestments] = useState<Investment[]>([])
   const [transactions, setTransactions] = useState<InvestmentTransaction[]>([])
+  const [clientAllocations, setClientAllocations] = useState<ClientAllocation[]>([])
   const [loading, setLoading] = useState(true)
 
   const fetchAll = useCallback(async () => {
     const supabase = createClient()
-    const [invRes, txRes] = await Promise.all([
+    const [invRes, txRes, allocRes] = await Promise.all([
       supabase.from('investments').select('*').order('buy_date', { ascending: false }),
       supabase.from('investment_transactions').select('*').order('date', { ascending: false }),
+      supabase.from('client_allocations').select('*').order('entry_date', { ascending: false }),
     ])
     setInvestments(invRes.data || [])
     setTransactions(txRes.data || [])
+    setClientAllocations(allocRes.data || [])
     setLoading(false)
   }, [])
 
@@ -93,7 +125,7 @@ export function useInvestments() {
     setTransactions((prev) => prev.filter((t) => t.investment_id !== id))
   }
 
-  const addTransaction = async (tx: { investment_id: string; type: 'deposit' | 'withdrawal' | 'value_update'; amount: number; date: string; notes?: string | null; fee_amount?: number }) => {
+  const addTransaction = async (tx: { investment_id: string; type: 'deposit' | 'withdrawal' | 'value_update'; amount: number; date: string; notes?: string | null; fee_amount?: number; exchange_rate?: number | null }) => {
     const supabase = createClient()
     const { data: { user } } = await supabase.auth.getUser()
     if (!user) return { error: 'Not authenticated' }
@@ -106,7 +138,7 @@ export function useInvestments() {
 
   const removeTransaction = async (id: string) => {
     const supabase = createClient()
-    
+
     // Find the transaction to check for fee
     const tx = transactions.find((t) => t.id === id)
     if (tx && tx.fee_amount && tx.fee_amount > 0) {
@@ -117,7 +149,7 @@ export function useInvestments() {
         await supabase.from('investments').update({ processing_fee: newFee }).eq('id', inv.id)
       }
     }
-    
+
     await supabase.from('investment_transactions').delete().eq('id', id)
     await fetchAll()
   }
@@ -494,10 +526,255 @@ export function useInvestments() {
     return results
   }, [transactions, getEnrichedInvestments])
 
+  // ─── Client Allocation Functions ───────────────────────────
+
+  const addClientAllocation = async (alloc: {
+    investment_id: string
+    client_name: string
+    ngn_amount: number
+    try_amount: number
+    entry_rate: number
+    entry_date: string
+    notes?: string | null
+  }) => {
+    const supabase = createClient()
+    const { data: { user } } = await supabase.auth.getUser()
+    if (!user) return { error: 'Not authenticated' }
+
+    const enriched = getEnrichedInvestments().find((i) => i.id === alloc.investment_id)
+    if (!enriched) return { error: 'Investment not found' }
+
+    const poolValueAtEntry = enriched.currentValue + alloc.try_amount
+
+    const { error } = await supabase.from('client_allocations').insert({
+      ...alloc,
+      user_id: user.id,
+      pool_value_at_entry: poolValueAtEntry,
+    })
+    if (error) return { error: error.message }
+
+    // Auto-create deposit transaction for the client's TRY amount
+    await supabase.from('investment_transactions').insert({
+      investment_id: alloc.investment_id,
+      user_id: user.id,
+      type: 'deposit',
+      amount: alloc.try_amount,
+      date: alloc.entry_date,
+      notes: `Client deposit: ${alloc.client_name}`,
+    })
+
+    await fetchAll()
+    return { error: null }
+  }
+
+  const settleClientAllocation = async (allocId: string, exitRate: number, exitDate: string, withdrawNgnAmount?: number) => {
+    const supabase = createClient()
+    const alloc = clientAllocations.find((a) => a.id === allocId)
+    if (!alloc) return { error: 'Allocation not found' }
+
+    const enriched = getEnrichedInvestments().find((i) => i.id === alloc.investment_id)
+    if (!enriched) return { error: 'Investment not found' }
+
+    const sharePct = alloc.pool_value_at_entry > 0 ? alloc.try_amount / alloc.pool_value_at_entry : 0
+    const currentTryShare = sharePct * enriched.currentValue
+
+    if (withdrawNgnAmount && withdrawNgnAmount > 0) {
+      // ─── Partial Withdrawal ───
+      const withdrawTry = withdrawNgnAmount / exitRate
+      if (withdrawTry > currentTryShare) return { error: 'Withdrawal exceeds current TRY share' }
+
+      const withdrawFraction = currentTryShare > 0 ? withdrawTry / currentTryShare : 0
+      const newTryAmount = alloc.try_amount * (1 - withdrawFraction)
+      const newNgnAmount = alloc.ngn_amount * (1 - withdrawFraction)
+
+      const { error } = await supabase.from('client_allocations').update({
+        try_amount: newTryAmount,
+        ngn_amount: newNgnAmount,
+      }).eq('id', allocId)
+      if (error) return { error: error.message }
+
+      // Auto-create withdrawal transaction
+      const { data: { user } } = await supabase.auth.getUser()
+      if (user) {
+        await supabase.from('investment_transactions').insert({
+          investment_id: alloc.investment_id,
+          user_id: user.id,
+          type: 'withdrawal',
+          amount: withdrawTry,
+          date: exitDate,
+          notes: `Client partial withdrawal: ${alloc.client_name} (₦${withdrawNgnAmount.toLocaleString()})`,
+        })
+      }
+
+      await fetchAll()
+      return { error: null }
+    }
+
+    // ─── Full Exit ───
+    const exitTryAmount = currentTryShare
+    const exitNgnAmount = exitTryAmount * exitRate
+
+    const { error } = await supabase.from('client_allocations').update({
+      exit_date: exitDate,
+      exit_try_amount: exitTryAmount,
+      exit_rate: exitRate,
+      exit_ngn_amount: exitNgnAmount,
+    }).eq('id', allocId)
+    if (error) return { error: error.message }
+
+    // Auto-create withdrawal transaction for the client's exit TRY amount
+    const { data: { user } } = await supabase.auth.getUser()
+    if (user) {
+      await supabase.from('investment_transactions').insert({
+        investment_id: alloc.investment_id,
+        user_id: user.id,
+        type: 'withdrawal',
+        amount: exitTryAmount,
+        date: exitDate,
+        notes: `Client settlement: ${alloc.client_name}`,
+      })
+    }
+
+    await fetchAll()
+    return { error: null }
+  }
+
+  const removeClientAllocation = async (id: string) => {
+    const supabase = createClient()
+    const alloc = clientAllocations.find((a) => a.id === id)
+
+    // Auto-remove the deposit transaction that was created for this client
+    if (alloc) {
+      await supabase.from('investment_transactions').delete()
+        .eq('investment_id', alloc.investment_id)
+        .eq('type', 'deposit')
+        .eq('amount', alloc.try_amount)
+        .ilike('notes', `%Client deposit: ${alloc.client_name}%`)
+    }
+
+    await supabase.from('client_allocations').delete().eq('id', id)
+    await fetchAll()
+  }
+
+  const getClientAllocationsForInvestment = useCallback((investmentId: string): ClientAllocationWithData[] => {
+    const enriched = getEnrichedInvestments().find((i) => i.id === investmentId)
+    if (!enriched) return []
+
+    const currentPoolValue = enriched.currentValue
+    const allocs = clientAllocations.filter((a) => a.investment_id === investmentId)
+
+    // Get latest exchange rate from value_update transactions
+    const invTxs = transactions.filter((t) => t.investment_id === investmentId)
+    const latestRateTx = invTxs
+      .filter((t) => t.type === 'value_update' && t.exchange_rate && t.exchange_rate > 0)
+      .sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at))[0]
+    const currentRate = latestRateTx?.exchange_rate ?? 0
+
+    return allocs.map((alloc) => {
+      const sharePct = alloc.pool_value_at_entry > 0 ? alloc.try_amount / alloc.pool_value_at_entry : 0
+
+      if (alloc.exit_date && alloc.exit_try_amount != null && alloc.exit_rate != null && alloc.exit_ngn_amount != null) {
+        // Settled — use exit values
+        const tryGrowthNgn = (alloc.exit_try_amount - alloc.try_amount) * alloc.entry_rate
+        const fxPlNgn = alloc.exit_try_amount * (alloc.exit_rate - alloc.entry_rate)
+        const totalPlNgn = alloc.exit_ngn_amount - alloc.ngn_amount
+        return {
+          ...alloc,
+          sharePct,
+          currentTryShare: alloc.exit_try_amount,
+          currentRate: alloc.exit_rate,
+          currentNgnValue: alloc.exit_ngn_amount,
+          tryGrowthNgn,
+          fxPlNgn,
+          totalPlNgn,
+          returnPct: alloc.ngn_amount > 0 ? (totalPlNgn / alloc.ngn_amount) * 100 : 0,
+        }
+      }
+
+      // Active — use current pool value and rate
+      const currentTryShare = sharePct * currentPoolValue
+      const currentNgnValue = currentRate > 0 ? currentTryShare * currentRate : 0
+      const tryGrowthNgn = (currentTryShare - alloc.try_amount) * alloc.entry_rate
+      const fxPlNgn = currentTryShare * (currentRate - alloc.entry_rate)
+      const totalPlNgn = currentNgnValue - alloc.ngn_amount
+
+      return {
+        ...alloc,
+        sharePct,
+        currentTryShare,
+        currentRate,
+        currentNgnValue,
+        tryGrowthNgn,
+        fxPlNgn,
+        totalPlNgn,
+        returnPct: alloc.ngn_amount > 0 ? (totalPlNgn / alloc.ngn_amount) * 100 : 0,
+      }
+    })
+  }, [clientAllocations, transactions, getEnrichedInvestments])
+
+  const getArbitragePerformance = useCallback(() => {
+    if (clientAllocations.length === 0) return null
+
+    const withData = clientAllocations.map((alloc) => {
+      const enriched = getEnrichedInvestments().find((i) => i.id === alloc.investment_id)
+      if (!enriched) return null
+
+      const invTxs = transactions.filter((t) => t.investment_id === alloc.investment_id)
+      const latestRateTx = invTxs
+        .filter((t) => t.type === 'value_update' && t.exchange_rate && t.exchange_rate > 0)
+        .sort((a, b) => b.date.localeCompare(a.date) || b.created_at.localeCompare(a.created_at))[0]
+      const currentRate = latestRateTx?.exchange_rate ?? 0
+
+      const sharePct = alloc.pool_value_at_entry > 0 ? alloc.try_amount / alloc.pool_value_at_entry : 0
+
+      if (alloc.exit_date && alloc.exit_try_amount != null && alloc.exit_rate != null && alloc.exit_ngn_amount != null) {
+        return {
+          ngnIn: alloc.ngn_amount,
+          ngnOut: alloc.exit_ngn_amount,
+          tryGrowthNgn: (alloc.exit_try_amount - alloc.try_amount) * alloc.entry_rate,
+          fxPlNgn: alloc.exit_try_amount * (alloc.exit_rate - alloc.entry_rate),
+          active: false,
+        }
+      }
+
+      const currentTryShare = sharePct * enriched.currentValue
+      const currentNgnValue = currentRate > 0 ? currentTryShare * currentRate : 0
+      return {
+        ngnIn: alloc.ngn_amount,
+        ngnOut: currentNgnValue,
+        tryGrowthNgn: (currentTryShare - alloc.try_amount) * alloc.entry_rate,
+        fxPlNgn: currentTryShare * (currentRate - alloc.entry_rate),
+        active: true,
+      }
+    }).filter(Boolean) as { ngnIn: number; ngnOut: number; tryGrowthNgn: number; fxPlNgn: number; active: boolean }[]
+
+    const totalNgnIn = withData.reduce((s, d) => s + d.ngnIn, 0)
+    const totalNgnOut = withData.reduce((s, d) => s + d.ngnOut, 0)
+    const totalTryGrowth = withData.reduce((s, d) => s + d.tryGrowthNgn, 0)
+    const totalFxPl = withData.reduce((s, d) => s + d.fxPlNgn, 0)
+    const totalPl = totalNgnOut - totalNgnIn
+    const activeCount = withData.filter((d) => d.active).length
+    const settledCount = withData.filter((d) => !d.active).length
+
+    return {
+      totalNgnIn,
+      totalNgnOut,
+      totalTryGrowth,
+      totalFxPl,
+      totalPl,
+      returnPct: totalNgnIn > 0 ? (totalPl / totalNgnIn) * 100 : 0,
+      activeCount,
+      settledCount,
+      totalCount: withData.length,
+    }
+  }, [clientAllocations, transactions, getEnrichedInvestments])
+
   return {
-    investments, transactions, loading,
+    investments, transactions, clientAllocations, loading,
     addInvestment, removeInvestment,
     addTransaction, removeTransaction,
-    getEnrichedInvestments, getPlatformGroups, getMonthlyPerformance, getYearlyReturns, fetchAll,
+    addClientAllocation, settleClientAllocation, removeClientAllocation,
+    getEnrichedInvestments, getPlatformGroups, getMonthlyPerformance, getYearlyReturns,
+    getClientAllocationsForInvestment, getArbitragePerformance, fetchAll,
   }
 }

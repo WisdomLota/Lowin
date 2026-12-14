@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useMemo, useEffect } from 'react'
-import { useInvestments, type CurrencyCode } from '@/hooks/useInvestments'
+import { useInvestments, type CurrencyCode, type ClientAllocationWithData } from '@/hooks/useInvestments'
 import { Header } from '@/components/layout/header'
 import { AddInvestmentModal } from '@/components/investments/add-investment-modal'
 import { TransactionModal } from '@/components/investments/transaction-modal'
@@ -35,6 +35,8 @@ export default function InvestmentsPage() {
     investments, loading, addInvestment,
     addTransaction, removeTransaction,
     getPlatformGroups, getMonthlyPerformance, getEnrichedInvestments, getYearlyReturns,
+    addClientAllocation, settleClientAllocation, removeClientAllocation,
+    getClientAllocationsForInvestment, getArbitragePerformance,
   } = useInvestments()
 
   const [activeTab, setActiveTab] = useState<InvTab>('mutual_fund')
@@ -47,13 +49,23 @@ export default function InvestmentsPage() {
     }
   }, [])
   const [addOpen, setAddOpen] = useState(false)
-  const [txTarget, setTxTarget] = useState<{ id: string; title: string; type: 'deposit' | 'withdrawal' | 'value_update' } | null>(null)
+  const [txTarget, setTxTarget] = useState<{ id: string; title: string; type: 'deposit' | 'withdrawal' | 'value_update'; currency?: string } | null>(null)
   const [expandedInv, setExpandedInv] = useState<string | null>(null)
 
   const allPlatformGroups = useMemo(() => getPlatformGroups(activeTab), [getPlatformGroups, activeTab])
 
   const [showAllTxForInv, setShowAllTxForInv] = useState<string | null>(null)
   const [yearlyReturnsTarget, setYearlyReturnsTarget] = useState<{ title: string; ids?: string[] } | null>(null)
+
+  // ─── Client Allocation UI State ───────────────────────────
+  const [addClientTarget, setAddClientTarget] = useState<{ investmentId: string; investmentTitle: string } | null>(null)
+  const [addClientForm, setAddClientForm] = useState({ client_name: '', ngn_amount: '', try_amount: '', entry_rate: '', entry_date: new Date().toISOString().split('T')[0], notes: '' })
+  const [settleTarget, setSettleTarget] = useState<{ allocId: string; clientName: string } | null>(null)
+  const [settleForm, setSettleForm] = useState({ exitRate: '', exitDate: new Date().toISOString().split('T')[0], withdrawAmount: '' })
+  const [arbPerfOpen, setArbPerfOpen] = useState(false)
+  // Custom TRY value update dialog (includes exchange rate field)
+  const [tryValueTarget, setTryValueTarget] = useState<{ id: string; title: string } | null>(null)
+  const [tryValueForm, setTryValueForm] = useState({ amount: '', exchange_rate: '', date: new Date().toISOString().split('T')[0], notes: '' })
 
   // Separate by currency
   const ngnGroups = useMemo(() => allPlatformGroups.map((g) => ({
@@ -67,7 +79,7 @@ export default function InvestmentsPage() {
     currentValue: g.investments.reduce((s, i) => s + i.currentValue, 0),
     netPL: g.investments.reduce((s, i) => s + i.netPL, 0),
   })), [allPlatformGroups])
-  
+
   const usdGroups = useMemo(() => allPlatformGroups.map((g) => ({
     ...g,
     investments: g.investments.filter((i) => i.currency === 'USD'),
@@ -182,10 +194,21 @@ export default function InvestmentsPage() {
     return Array.from(platforms).sort()
   }, [investments])
 
+  // Arbitrage performance data
+  const arbPerf = useMemo(() => getArbitragePerformance(), [getArbitragePerformance])
+
   function renderInvestmentsList(group: typeof ngnGroups[number]) {
     return (
       <div className="divide-y divide-zinc-800/50">
-        {group.investments.map((inv) => (
+        {group.investments.map((inv) => {
+          const isTry = inv.currency === 'TRY'
+          const clientAllocs = isTry ? getClientAllocationsForInvestment(inv.id) : []
+          const activeAllocs = clientAllocs.filter((a) => !a.exit_date)
+          const settledAllocs = clientAllocs.filter((a) => !!a.exit_date)
+          const totalClientTry = activeAllocs.reduce((s, a) => s + a.currentTryShare, 0)
+          const myTryShare = inv.currentValue - totalClientTry
+
+          return (
           <div key={inv.id}>
             <div
               onClick={() => setExpandedInv(expandedInv === inv.id ? null : inv.id)}
@@ -228,6 +251,20 @@ export default function InvestmentsPage() {
                   ))}
                 </div>
 
+                {/* TRY pool breakdown: my share vs client shares */}
+                {isTry && activeAllocs.length > 0 && (
+                  <div className="grid grid-cols-2 gap-3 mb-3">
+                    <div className="bg-[#2a1a00]/50 rounded px-3 py-2 border border-[#874708]/20">
+                      <p className="text-xs text-zinc-500">My TRY Share</p>
+                      <p className="text-sm font-mono text-white">{formatCurrency(myTryShare, 'TRY')}</p>
+                    </div>
+                    <div className="bg-[#2a1a00]/50 rounded px-3 py-2 border border-[#874708]/20">
+                      <p className="text-xs text-zinc-500">Clients&apos; TRY Share</p>
+                      <p className="text-sm font-mono text-[#FF8D19]">{formatCurrency(totalClientTry, 'TRY')}</p>
+                    </div>
+                  </div>
+                )}
+
                 {inv.units && inv.unit_price && (
                   <p className="text-xs text-zinc-500 mb-3">
                     {inv.units} units @ {formatCurrency(inv.unit_price, inv.currency)}/unit
@@ -238,19 +275,27 @@ export default function InvestmentsPage() {
                   <p className="text-xs text-zinc-500 mb-3">Note: {inv.notes}</p>
                 )}
 
-                <div className="flex gap-2 mb-3">
+                <div className="flex gap-2 mb-3 flex-wrap">
+                  {isTry ? (
+                    <Button size="sm" variant="outline"
+                      onClick={() => { setTryValueTarget({ id: inv.id, title: inv.title }); setTryValueForm({ amount: '', exchange_rate: '', date: new Date().toISOString().split('T')[0], notes: '' }) }}
+                      className="border-[#874708]/30 text-zinc-300 hover:bg-[#2a1a00] text-xs">
+                      Update Value + Rate
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="outline"
+                      onClick={() => setTxTarget({ id: inv.id, title: inv.title, type: 'value_update', currency: inv.currency })}
+                      className="border-[#874708]/30 text-zinc-300 hover:bg-[#2a1a00] text-xs">
+                      Update Value
+                    </Button>
+                  )}
                   <Button size="sm" variant="outline"
-                    onClick={() => setTxTarget({ id: inv.id, title: inv.title, type: 'value_update' })}
-                    className="border-[#874708]/30 text-zinc-300 hover:bg-[#2a1a00] text-xs">
-                    Update Value
-                  </Button>
-                  <Button size="sm" variant="outline"
-                    onClick={() => setTxTarget({ id: inv.id, title: inv.title, type: 'deposit' })}
+                    onClick={() => setTxTarget({ id: inv.id, title: inv.title, type: 'deposit', currency: inv.currency })}
                     className="border-[#874708]/30 text-zinc-300 hover:bg-[#2a1a00] text-xs">
                     Add Deposit
                   </Button>
                   <Button size="sm" variant="outline"
-                    onClick={() => setTxTarget({ id: inv.id, title: inv.title, type: 'withdrawal' })}
+                    onClick={() => setTxTarget({ id: inv.id, title: inv.title, type: 'withdrawal', currency: inv.currency })}
                     className="border-[#874708]/30 text-zinc-300 hover:bg-[#2a1a00] text-xs">
                     Withdrawal
                   </Button>
@@ -259,6 +304,13 @@ export default function InvestmentsPage() {
                     className="border-[#874708]/30 text-[#FF8D19] hover:bg-[#2a1a00] text-xs">
                     📊 Yearly
                   </Button>
+                  {isTry && (
+                    <Button size="sm" variant="outline"
+                      onClick={() => { setAddClientTarget({ investmentId: inv.id, investmentTitle: inv.title }); setAddClientForm({ client_name: '', ngn_amount: '', try_amount: '', entry_rate: '', entry_date: new Date().toISOString().split('T')[0], notes: '' }) }}
+                      className="border-[#874708]/30 text-[#FF8D19] hover:bg-[#2a1a00] text-xs">
+                      + Add Client
+                    </Button>
+                  )}
                 </div>
 
                 {inv.transactions.length > 0 && (
@@ -276,6 +328,7 @@ export default function InvestmentsPage() {
                               {tx.type === 'value_update' ? 'Value' : tx.type === 'deposit' ? 'Deposit' : 'Withdraw'}
                             </span>
                             <span className="text-zinc-400">{tx.date}</span>
+                            {tx.exchange_rate && <span className="text-zinc-500">@ ₦{tx.exchange_rate}/₺</span>}
                             {tx.notes && <span className="text-zinc-600 italic">— {tx.notes}</span>}
                           </div>
                           <div className="flex items-center gap-2">
@@ -307,10 +360,80 @@ export default function InvestmentsPage() {
                     )}
                   </div>
                 )}
+
+                {/* Client Allocations Section (TRY only) */}
+                {isTry && clientAllocs.length > 0 && (
+                  <div className="mt-4 border-t border-[#874708]/20 pt-3">
+                    <p className="text-xs text-[#FF8D19] font-medium mb-2">Client Allocations</p>
+
+                    {/* Active allocations */}
+                    {activeAllocs.length > 0 && (
+                      <div className="space-y-2 mb-3">
+                        <p className="text-[11px] uppercase tracking-wide text-zinc-500">Active</p>
+                        {activeAllocs.map((a) => (
+                          <div key={a.id} className="bg-[#2a1a00]/50 rounded-lg px-3 py-2.5 border border-[#874708]/15">
+                            <div className="flex items-center justify-between mb-2">
+                              <span className="text-sm font-medium text-white">{a.client_name}</span>
+                              <div className="flex items-center gap-2">
+                                <Button size="sm" variant="outline"
+                                  onClick={() => { setSettleTarget({ allocId: a.id, clientName: a.client_name }); setSettleForm({ exitRate: '', exitDate: new Date().toISOString().split('T')[0] }) }}
+                                  className="border-[#874708]/30 text-[#FF8D19] hover:bg-[#2a1a00] text-[10px] h-6 px-2">
+                                  Settle
+                                </Button>
+                                <button
+                                  onClick={async () => { await removeClientAllocation(a.id); toast.success('Allocation removed') }}
+                                  className="text-zinc-600 hover:text-[#F32400] text-sm">×</button>
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                              <div><span className="text-zinc-500">NGN In</span><p className="font-mono text-zinc-300">{formatCurrency(a.ngn_amount, 'NGN')}</p></div>
+                              <div><span className="text-zinc-500">TRY Allocated</span><p className="font-mono text-zinc-300">{formatCurrency(a.try_amount, 'TRY')}</p></div>
+                              <div><span className="text-zinc-500">Entry Rate</span><p className="font-mono text-zinc-300">₦{a.entry_rate}/₺</p></div>
+                              <div><span className="text-zinc-500">Share</span><p className="font-mono text-zinc-300">{(a.sharePct * 100).toFixed(2)}%</p></div>
+                              <div><span className="text-zinc-500">Current TRY</span><p className="font-mono text-white">{formatCurrency(a.currentTryShare, 'TRY')}</p></div>
+                              <div><span className="text-zinc-500">Current NGN Value</span><p className="font-mono text-white">{a.currentRate > 0 ? formatCurrency(a.currentNgnValue, 'NGN') : 'N/A'}</p></div>
+                              <div><span className="text-zinc-500">TRY Growth (₦)</span><p className={cn('font-mono', a.tryGrowthNgn >= 0 ? 'text-[#32BC00]' : 'text-[#F32400]')}>{a.tryGrowthNgn >= 0 ? '+' : '-'}{formatCurrency(a.tryGrowthNgn, 'NGN')}</p></div>
+                              <div><span className="text-zinc-500">FX P/L (₦)</span><p className={cn('font-mono', a.fxPlNgn >= 0 ? 'text-[#32BC00]' : 'text-[#F32400]')}>{a.fxPlNgn >= 0 ? '+' : '-'}{formatCurrency(a.fxPlNgn, 'NGN')}</p></div>
+                            </div>
+                            <div className="mt-2 flex items-center gap-2 text-xs">
+                              <span className="text-zinc-500">Total P/L:</span>
+                              <span className={cn('font-mono font-semibold', a.totalPlNgn >= 0 ? 'text-[#32BC00]' : 'text-[#F32400]')}>
+                                {a.totalPlNgn >= 0 ? '+' : '-'}{formatCurrency(a.totalPlNgn, 'NGN')} ({a.returnPct >= 0 ? '+' : ''}{a.returnPct.toFixed(2)}%)
+                              </span>
+                            </div>
+                            {a.notes && <p className="text-[11px] text-zinc-600 mt-1 italic">{a.notes}</p>}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Settled allocations */}
+                    {settledAllocs.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-[11px] uppercase tracking-wide text-zinc-500">Settled</p>
+                        {settledAllocs.map((a) => (
+                          <div key={a.id} className="bg-[#2a1a00]/30 rounded-lg px-3 py-2.5 border border-zinc-800/30 opacity-70">
+                            <div className="flex items-center justify-between mb-2">
+                              <span className="text-sm font-medium text-zinc-400">{a.client_name}</span>
+                              <span className="text-[10px] text-zinc-600">Settled {a.exit_date}</span>
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                              <div><span className="text-zinc-500">NGN In</span><p className="font-mono text-zinc-400">{formatCurrency(a.ngn_amount, 'NGN')}</p></div>
+                              <div><span className="text-zinc-500">NGN Out</span><p className="font-mono text-zinc-300">{formatCurrency(a.currentNgnValue, 'NGN')}</p></div>
+                              <div><span className="text-zinc-500">Total P/L</span><p className={cn('font-mono', a.totalPlNgn >= 0 ? 'text-[#32BC00]' : 'text-[#F32400]')}>{a.totalPlNgn >= 0 ? '+' : '-'}{formatCurrency(a.totalPlNgn, 'NGN')} ({a.returnPct >= 0 ? '+' : ''}{a.returnPct.toFixed(2)}%)</p></div>
+                              <div><span className="text-zinc-500">Exit Rate</span><p className="font-mono text-zinc-400">₦{a.exit_rate}/₺</p></div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
-        ))}
+          )
+        })}
       </div>
     )
   }
@@ -377,7 +500,7 @@ export default function InvestmentsPage() {
       )}
 
       {/* Yearly Returns Buttons for section summaries */}
-      <div className="px-4 sm:px-6 py-1.5 border-b border-[#874708]/20 flex gap-3">
+      <div className="px-4 sm:px-6 py-1.5 border-b border-[#874708]/20 flex gap-3 flex-wrap">
         {summary.ngn.totalInvested > 0 && (
           <button
             onClick={() => setYearlyReturnsTarget({ title: `${activeTab === 'mutual_fund' ? 'Mutual Funds' : activeTab === 'stock' ? 'Stocks' : activeTab === 'treasury_bill' ? 'T-Bills' : 'Savings'} (₦)`, ids: enrichedInvestments.filter((i) => i.type === activeTab && i.currency !== 'USD' && i.currency !== 'TRY').map((i) => i.id) })}
@@ -408,6 +531,14 @@ export default function InvestmentsPage() {
         >
           📊 All Yearly Returns
         </button>
+        {arbPerf && (
+          <button
+            onClick={() => setArbPerfOpen(true)}
+            className="text-xs text-[#FF8D19] hover:text-[#FF8D19]/80 font-medium"
+          >
+            💱 Currency Arbitrage
+          </button>
+        )}
       </div>
 
       {/* Total Portfolio Worth Button + Summary */}
@@ -941,6 +1072,224 @@ export default function InvestmentsPage() {
           defaultType={txTarget.type}
           currentValue={enrichedInvestments.find((i) => i.id === txTarget.id)?.currentValue}
         />
+      )}
+
+      {/* TRY Value Update Dialog (with exchange rate) */}
+      {tryValueTarget && (
+        <Dialog open={!!tryValueTarget} onOpenChange={(isOpen) => !isOpen && setTryValueTarget(null)}>
+          <DialogContent className="bg-[#1a0f00] border-[#874708]/20 text-white max-w-sm!">
+            <DialogHeader>
+              <DialogTitle className="text-white text-base">Update TRY Value — {tryValueTarget.title}</DialogTitle>
+              <p className="text-xs text-zinc-500 mt-1">Current value + current NGN/TRY exchange rate</p>
+            </DialogHeader>
+            <form onSubmit={async (e) => {
+              e.preventDefault()
+              const amount = parseFloat(tryValueForm.amount)
+              const rate = tryValueForm.exchange_rate ? parseFloat(tryValueForm.exchange_rate) : null
+              if (!amount || amount <= 0) { toast.error('Enter a valid amount'); return }
+              const result = await addTransaction({
+                investment_id: tryValueTarget.id,
+                type: 'value_update',
+                amount,
+                date: tryValueForm.date,
+                notes: tryValueForm.notes || null,
+                exchange_rate: rate,
+              })
+              if (result.error) { toast.error(result.error) } else {
+                toast.success('Value updated')
+                setTryValueTarget(null)
+              }
+            }} className="space-y-3 mt-3">
+              <div>
+                <label className="text-xs text-zinc-400">Current TRY Value</label>
+                <input type="number" step="any" required value={tryValueForm.amount} onChange={(e) => setTryValueForm({ ...tryValueForm, amount: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="e.g. 50000" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">NGN/TRY Rate (₦ per ₺1)</label>
+                <input type="number" step="any" value={tryValueForm.exchange_rate} onChange={(e) => setTryValueForm({ ...tryValueForm, exchange_rate: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="e.g. 48.5 (optional)" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Date</label>
+                <input type="date" required value={tryValueForm.date} onChange={(e) => setTryValueForm({ ...tryValueForm, date: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Notes (optional)</label>
+                <input type="text" value={tryValueForm.notes} onChange={(e) => setTryValueForm({ ...tryValueForm, notes: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="Optional note" />
+              </div>
+              <Button type="submit" className="w-full bg-[#FF8D19] hover:bg-[#e67d15] text-white text-sm">Save Value Update</Button>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* Add Client Allocation Dialog */}
+      {addClientTarget && (
+        <Dialog open={!!addClientTarget} onOpenChange={(isOpen) => !isOpen && setAddClientTarget(null)}>
+          <DialogContent className="bg-[#1a0f00] border-[#874708]/20 text-white max-w-sm!">
+            <DialogHeader>
+              <DialogTitle className="text-white text-base">Add Client — {addClientTarget.investmentTitle}</DialogTitle>
+              <p className="text-xs text-zinc-500 mt-1">Record a client&apos;s NGN→TRY allocation into this pool</p>
+            </DialogHeader>
+            <form onSubmit={async (e) => {
+              e.preventDefault()
+              const ngn = parseFloat(addClientForm.ngn_amount)
+              const tryAmt = parseFloat(addClientForm.try_amount)
+              const rate = parseFloat(addClientForm.entry_rate)
+              if (!addClientForm.client_name.trim()) { toast.error('Enter client name'); return }
+              if (!ngn || ngn <= 0 || !tryAmt || tryAmt <= 0 || !rate || rate <= 0) { toast.error('All amounts must be positive'); return }
+              const result = await addClientAllocation({
+                investment_id: addClientTarget.investmentId,
+                client_name: addClientForm.client_name.trim(),
+                ngn_amount: ngn,
+                try_amount: tryAmt,
+                entry_rate: rate,
+                entry_date: addClientForm.entry_date,
+                notes: addClientForm.notes || null,
+              })
+              if (result.error) { toast.error(result.error) } else {
+                toast.success(`Client ${addClientForm.client_name} added`)
+                setAddClientTarget(null)
+              }
+            }} className="space-y-3 mt-3">
+              <div>
+                <label className="text-xs text-zinc-400">Client Name</label>
+                <input type="text" required value={addClientForm.client_name} onChange={(e) => setAddClientForm({ ...addClientForm, client_name: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="e.g. John" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">NGN Amount (₦ received from client)</label>
+                <input type="number" step="any" required value={addClientForm.ngn_amount} onChange={(e) => setAddClientForm({ ...addClientForm, ngn_amount: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="e.g. 500000" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">TRY Amount (₺ converted and added to pool)</label>
+                <input type="number" step="any" required value={addClientForm.try_amount} onChange={(e) => setAddClientForm({ ...addClientForm, try_amount: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="e.g. 10000" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Entry Rate (₦ per ₺1 at time of conversion)</label>
+                <input type="number" step="any" required value={addClientForm.entry_rate} onChange={(e) => setAddClientForm({ ...addClientForm, entry_rate: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="e.g. 50" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Entry Date</label>
+                <input type="date" required value={addClientForm.entry_date} onChange={(e) => setAddClientForm({ ...addClientForm, entry_date: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Notes (optional)</label>
+                <input type="text" value={addClientForm.notes} onChange={(e) => setAddClientForm({ ...addClientForm, notes: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="Optional note" />
+              </div>
+              <Button type="submit" className="w-full bg-[#FF8D19] hover:bg-[#e67d15] text-white text-sm">Add Client Allocation</Button>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* Settle Client Dialog */}
+      {settleTarget && (
+        <Dialog open={!!settleTarget} onOpenChange={(isOpen) => !isOpen && setSettleTarget(null)}>
+          <DialogContent className="bg-[#1a0f00] border-[#874708]/20 text-white max-w-sm!">
+            <DialogHeader>
+              <DialogTitle className="text-white text-base">Settle — {settleTarget.clientName}</DialogTitle>
+              <p className="text-xs text-zinc-500 mt-1">Withdraw a specific ₦ amount or leave empty for full exit</p>
+            </DialogHeader>
+            <form onSubmit={async (e) => {
+              e.preventDefault()
+              const rate = parseFloat(settleForm.exitRate)
+              if (!rate || rate <= 0) { toast.error('Enter a valid exit rate'); return }
+              const withdrawAmt = parseFloat(settleForm.withdrawAmount) || undefined
+              const result = await settleClientAllocation(settleTarget.allocId, rate, settleForm.exitDate, withdrawAmt)
+              if (result.error) { toast.error(result.error) } else {
+                toast.success(withdrawAmt ? `₦${withdrawAmt.toLocaleString()} withdrawn for ${settleTarget.clientName}` : `${settleTarget.clientName} fully settled`)
+                setSettleTarget(null)
+                setSettleForm({ exitRate: '', exitDate: new Date().toISOString().split('T')[0], withdrawAmount: '' })
+              }
+            }} className="space-y-3 mt-3">
+              <div>
+                <label className="text-xs text-zinc-400">Withdrawal Amount (₦)</label>
+                <input type="number" step="any" value={settleForm.withdrawAmount} onChange={(e) => setSettleForm({ ...settleForm, withdrawAmount: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="Leave empty for full exit" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Exit Rate (₦ per ₺1 now)</label>
+                <input type="number" step="any" required value={settleForm.exitRate} onChange={(e) => setSettleForm({ ...settleForm, exitRate: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]"
+                  placeholder="e.g. 55" />
+              </div>
+              <div>
+                <label className="text-xs text-zinc-400">Date</label>
+                <input type="date" required value={settleForm.exitDate} onChange={(e) => setSettleForm({ ...settleForm, exitDate: e.target.value })}
+                  className="w-full mt-1 bg-[#2a1a00] border border-[#874708]/30 rounded px-3 py-2 text-sm text-white focus:outline-none focus:border-[#FF8D19]" />
+              </div>
+              <Button type="submit" className="w-full bg-[#FF8D19] hover:bg-[#e67d15] text-white text-sm">{settleForm.withdrawAmount ? 'Withdraw' : 'Full Exit'}</Button>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {/* Currency Arbitrage Performance Modal */}
+      {arbPerf && (
+        <Dialog open={arbPerfOpen} onOpenChange={setArbPerfOpen}>
+          <DialogContent className="bg-[#1a0f00] border-[#874708]/20 text-white max-w-md!">
+            <DialogHeader>
+              <DialogTitle className="text-white text-base">💱 Currency Arbitrage Performance</DialogTitle>
+              <p className="text-xs text-zinc-500 mt-1">NGN→TRY→NGN strategy across all clients</p>
+            </DialogHeader>
+            <div className="space-y-3 mt-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="bg-[#2a1a00]/50 rounded px-3 py-2">
+                  <p className="text-xs text-zinc-500">Total NGN In</p>
+                  <p className="text-sm font-mono text-white">{formatCurrency(arbPerf.totalNgnIn, 'NGN')}</p>
+                </div>
+                <div className="bg-[#2a1a00]/50 rounded px-3 py-2">
+                  <p className="text-xs text-zinc-500">Current NGN Value</p>
+                  <p className="text-sm font-mono text-white">{formatCurrency(arbPerf.totalNgnOut, 'NGN')}</p>
+                </div>
+              </div>
+              <div className="bg-[#2a1a00]/50 rounded px-3 py-3">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-sm text-zinc-300">Total P/L</span>
+                  <span className={cn('text-lg font-mono font-bold', arbPerf.totalPl >= 0 ? 'text-[#32BC00]' : 'text-[#F32400]')}>
+                    {arbPerf.totalPl >= 0 ? '+' : '-'}{formatCurrency(arbPerf.totalPl, 'NGN')} ({arbPerf.returnPct >= 0 ? '+' : ''}{arbPerf.returnPct.toFixed(2)}%)
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div>
+                    <span className="text-zinc-500">From TRY Growth</span>
+                    <p className={cn('font-mono', arbPerf.totalTryGrowth >= 0 ? 'text-[#32BC00]' : 'text-[#F32400]')}>
+                      {arbPerf.totalTryGrowth >= 0 ? '+' : '-'}{formatCurrency(arbPerf.totalTryGrowth, 'NGN')}
+                    </p>
+                  </div>
+                  <div>
+                    <span className="text-zinc-500">From FX Movement</span>
+                    <p className={cn('font-mono', arbPerf.totalFxPl >= 0 ? 'text-[#32BC00]' : 'text-[#F32400]')}>
+                      {arbPerf.totalFxPl >= 0 ? '+' : '-'}{formatCurrency(arbPerf.totalFxPl, 'NGN')}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="flex justify-between text-xs text-zinc-500">
+                <span>{arbPerf.activeCount} active · {arbPerf.settledCount} settled</span>
+                <span>{arbPerf.totalCount} total allocations</span>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
       )}
     </div>
   )
