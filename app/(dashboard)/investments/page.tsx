@@ -376,7 +376,7 @@ export default function InvestmentsPage() {
                               <span className="text-sm font-medium text-white">{a.client_name}</span>
                               <div className="flex items-center gap-2">
                                 <Button size="sm" variant="outline"
-                                  onClick={() => { setSettleTarget({ allocId: a.id, clientName: a.client_name }); setSettleForm({ exitRate: '', exitDate: new Date().toISOString().split('T')[0] }) }}
+                                  onClick={() => { setSettleTarget({ allocId: a.id, clientName: a.client_name }); setSettleForm({ exitRate: '', exitDate: new Date().toISOString().split('T')[0], withdrawAmount: '' }) }}
                                   className="border-[#874708]/30 text-[#FF8D19] hover:bg-[#2a1a00] text-[10px] h-6 px-2">
                                   Settle
                                 </Button>
